@@ -1,0 +1,13 @@
+# builds
+build*/
+dist/
+*.log
+# local tools, notes and test data
+/build.ps1
+/NOTES.local.md
+/summary.py
+/driver/
+/report/
+/screenshots/
+/src/screens.cpp
+*.csv

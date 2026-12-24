@@ -1,0 +1,12 @@
+{
+	"geode": "6.1.0",
+	"gd": {
+		"win": "2.2091"
+	},
+	"id": "psycho-visual.song-sync",
+	"name": "Song Sync",
+	"version": "v0.3.0",
+	"developer": "psycho-visual",
+	"description": "Starts the song at the same moment every attempt",
+	"tags": ["utility", "offline", "music"]
+}
