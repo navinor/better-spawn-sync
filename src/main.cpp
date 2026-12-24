@@ -27,6 +27,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -204,8 +205,11 @@ double s_realDelta = 0;         // unscaled dt passed to CCScheduler::update
 double s_delta = 0;             // scaled dt passed to GJBaseGameLayer::update
 double s_levelTimeBefore = 0;
 double s_extraDeltaBefore = 0;
+double s_lastUpdateTime = 0;    // wall clock of the last frame that stepped physics
 bool s_inUpdate = false;
 int s_insideReset = 0;
+bool s_inPauseGame = false;
+double s_prePauseGroupPitch = 1.0;
 bool s_seeked = false;          // the song was seeked for the coming attempt
 bool s_awaitingResume = false;
 bool s_resetResumed = false;
@@ -217,10 +221,46 @@ int s_musicID = 0;
 unsigned int s_count = 0;
 std::string s_rows;             // log lines waiting to be written
 std::string s_triggerRows;
+std::string s_pauseRows;
+
+struct ChannelTrack {
+    FMOD::Channel* channel = nullptr;
+    double songRate = 44100;
+    unsigned int lastPcm = 0;
+    double masterAtPcmZero = 0;
+    bool looping = false;
+    unsigned int loopStart = 0;
+    unsigned int loopEnd = 0;
+    int settleSamples = 0;
+    bool settled = false;
+    bool valid = false;
+};
+
+struct PausedChannel {
+    int musicID = 0;
+    FMOD::Channel* channel = nullptr;
+    double songRate = 44100;
+    double groupPitch = 1.0;
+    double exactPcmAtFreeze = 0;
+    unsigned int pcmAtPause = 0;
+    bool looping = false;
+    unsigned int loopStart = 0;
+    unsigned int loopEnd = 0;
+    unsigned int lengthPcm = 0;
+    bool hasStop = false;
+    bool stopChannels = true;
+    double remStopSec = 0;
+    std::vector<std::pair<double, float>> fadePointsSec;
+    bool seekIssued = false;
+    bool seekSkipped = false;
+    bool pastEnd = false;
+    double desiredPcmUnwrapped = 0;
+};
 
 struct PendingTrigger {
     double due = 0;
     double plannedStart = 0;
+    double pausedOffset = 0;
     int skipSongMs = 0;
     float pitch = 1.f;
     bool fromReset = false;
@@ -228,6 +268,7 @@ struct PendingTrigger {
     bool seeked = false;
     bool retriedSeek = false;
     bool parkedForReset = false;
+    bool paused = false;
     bool fixed = true;
 };
 
@@ -250,6 +291,7 @@ struct StartingTrigger {
 struct TriggerMeasure {
     bool active = false;
     bool fixed = false;
+    bool isPause = false;
     int channelID = 0;
     double due = 0;
     double advanceReal = 0;
@@ -265,6 +307,10 @@ struct TriggerMeasure {
 // channel cannot overwrite an already-prepped entry waiting for Load Prep.
 std::unordered_map<int, PendingTrigger> s_pending;
 std::unordered_map<int, PendingTrigger> s_pendingReady;
+std::unordered_map<int, ChannelTrack> s_tracks;
+std::vector<PausedChannel> s_pausedChannels;
+bool s_pausedStateValid = false;
+bool s_pausedFixed = false;
 ActivatingTrigger s_activating;
 StartingTrigger s_startingTrigger;
 std::vector<TriggerMeasure> s_triggerMeasures;
@@ -278,15 +324,46 @@ double groupPitch(FMODAudioEngine* engine) {
     return 1.0;
 }
 
-double effectiveChannelRate(FMOD::Channel* channel, FMOD::ChannelGroup* group) {
+double effectiveChannelRate(FMOD::Channel* channel, double grpPitch) {
     if (!channel) return 44100.0;
     float freq = 0.f;
     float chPitch = 1.f;
-    float grpPitch = 1.f;
     if (channel->getFrequency(&freq) != FMOD_OK || freq <= 0.f) freq = 44100.f;
     if (channel->getPitch(&chPitch) != FMOD_OK || chPitch <= 0.f) chPitch = 1.f;
-    if (!group || group->getPitch(&grpPitch) != FMOD_OK || grpPitch <= 0.f) grpPitch = 1.f;
-    return static_cast<double>(freq) * static_cast<double>(chPitch) * static_cast<double>(grpPitch);
+    double const gp = grpPitch > 0.0 ? grpPitch : 1.0;
+    return static_cast<double>(freq) * static_cast<double>(chPitch) * gp;
+}
+
+double effectiveChannelRate(FMOD::Channel* channel, FMOD::ChannelGroup* group) {
+    float gp = 1.f;
+    if (!group || group->getPitch(&gp) != FMOD_OK || gp <= 0.f) gp = 1.f;
+    return effectiveChannelRate(channel, static_cast<double>(gp));
+}
+
+// GD opens every music stream with FMOD_LOOP_NORMAL and disables looping via setLoopCount(0).
+bool readChannelLoop(FMOD::Channel* channel, unsigned int& loopStart, unsigned int& loopEnd) {
+    loopStart = 0;
+    loopEnd = 0;
+    if (!channel) return false;
+    FMOD_MODE mode = 0;
+    int loopCount = 0;
+    if (channel->getMode(&mode) != FMOD_OK || !(mode & FMOD_LOOP_NORMAL)) return false;
+    if (channel->getLoopCount(&loopCount) != FMOD_OK || loopCount == 0) return false;
+    if (channel->getLoopPoints(&loopStart, FMOD_TIMEUNIT_PCM, &loopEnd, FMOD_TIMEUNIT_PCM) != FMOD_OK) return false;
+    return loopEnd > loopStart;
+}
+
+void seedTrack(int musicID, FMOD::Channel* channel, double targetMaster, unsigned int initialPcm, double songRate) {
+    if (!channel || songRate <= 0.0 || targetMaster <= 0.0) return;
+    ChannelTrack tr;
+    tr.channel = channel;
+    tr.songRate = songRate;
+    tr.lastPcm = initialPcm;
+    tr.masterAtPcmZero = targetMaster - static_cast<double>(initialPcm) * (s_clock.rate / songRate);
+    tr.looping = readChannelLoop(channel, tr.loopStart, tr.loopEnd);
+    tr.settled = true;
+    tr.valid = true;
+    s_tracks[musicID] = tr;
 }
 
 bool isSoundReady(FMOD::Sound* sound) {
@@ -294,6 +371,119 @@ bool isSoundReady(FMOD::Sound* sound) {
     FMOD_OPENSTATE state = FMOD_OPENSTATE_ERROR;
     if (sound->getOpenState(&state, nullptr, nullptr, nullptr) != FMOD_OK) return false;
     return state == FMOD_OPENSTATE_READY || state == FMOD_OPENSTATE_PLAYING;
+}
+
+void waitSoundReady(FMOD::Channel* channel, double maxWaitSec = 0.025) {
+    if (!channel) return;
+    FMOD::Sound* sound = nullptr;
+    if (channel->getCurrentSound(&sound) != FMOD_OK || !sound) return;
+    double const deadline = now() + maxWaitSec;
+    for (;;) {
+        FMOD_OPENSTATE state = FMOD_OPENSTATE_ERROR;
+        if (sound->getOpenState(&state, nullptr, nullptr, nullptr) != FMOD_OK) break;
+        if (state == FMOD_OPENSTATE_READY || state == FMOD_OPENSTATE_ERROR || state == FMOD_OPENSTATE_PLAYING) break;
+        if (now() >= deadline) break;
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+    }
+}
+
+// Wait for all pending pause-resume seeks together under one shared deadline so multi-channel
+// seeks decode in parallel without stacking per-channel waits.
+void waitPausedSeeksReady(std::vector<PausedChannel> const& channels, double maxWaitSec) {
+    double const deadline = now() + maxWaitSec;
+    for (;;) {
+        bool anyPending = false;
+        for (auto const& sc : channels) {
+            if (!sc.channel || !sc.seekIssued || sc.seekSkipped || sc.pastEnd) continue;
+            FMOD::Sound* sound = nullptr;
+            if (sc.channel->getCurrentSound(&sound) != FMOD_OK || !sound) continue;
+            FMOD_OPENSTATE state = FMOD_OPENSTATE_ERROR;
+            if (sound->getOpenState(&state, nullptr, nullptr, nullptr) != FMOD_OK) continue;
+            if (state != FMOD_OPENSTATE_READY && state != FMOD_OPENSTATE_ERROR && state != FMOD_OPENSTATE_PLAYING) {
+                anyPending = true;
+                break;
+            }
+        }
+        if (!anyPending || now() >= deadline) break;
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+    }
+}
+
+bool issuePauseSeek(PausedChannel& sc, double leadSec) {
+    if (!sc.channel || sc.songRate <= 0.0) return false;
+    double const desired = sc.exactPcmAtFreeze + leadSec * sc.songRate;
+    if (desired <= static_cast<double>(sc.pcmAtPause)) {
+        sc.desiredPcmUnwrapped = static_cast<double>(sc.pcmAtPause);
+        sc.seekIssued = true;
+        sc.seekSkipped = true;
+        return true;
+    }
+    if (!sc.looping && sc.lengthPcm > 0 && desired >= static_cast<double>(sc.lengthPcm)) {
+        sc.pastEnd = true;
+        sc.seekIssued = true;
+        sc.seekSkipped = true;
+        return true;
+    }
+    double seekTarget = desired;
+    if (sc.looping && seekTarget >= static_cast<double>(sc.loopEnd)) {
+        double const loopLen = static_cast<double>(sc.loopEnd - sc.loopStart);
+        seekTarget = static_cast<double>(sc.loopStart) + std::fmod(seekTarget - static_cast<double>(sc.loopStart), loopLen);
+    }
+    unsigned int const posPcm = static_cast<unsigned int>(std::llround(std::max(0.0, seekTarget)));
+    if (sc.channel->setPosition(posPcm, FMOD_TIMEUNIT_PCM) != FMOD_OK) return false;
+    sc.desiredPcmUnwrapped = desired;
+    sc.seekIssued = true;
+    sc.seekSkipped = false;
+    return true;
+}
+
+double unwrapPausedPcm(PausedChannel const& sc, unsigned int actualPcm) {
+    double actualUnwrapped = static_cast<double>(actualPcm);
+    if (sc.looping) {
+        double const loopLen = static_cast<double>(sc.loopEnd - sc.loopStart);
+        if (loopLen > 0.0) {
+            double const wraps = std::round((sc.desiredPcmUnwrapped - actualUnwrapped) / loopLen);
+            actualUnwrapped += wraps * loopLen;
+        }
+    }
+    return actualUnwrapped;
+}
+
+void restoreFadePoints(PausedChannel const& sc, unsigned long long chStartParent, double advanceSec, double parentRate) {
+    if (sc.fadePointsSec.empty() || !sc.channel) return;
+    auto pts = sc.fadePointsSec;
+    std::sort(pts.begin(), pts.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+    sc.channel->removeFadePoints(0, std::numeric_limits<unsigned long long>::max());
+
+    bool addedStart = false;
+    for (size_t i = 0; i < pts.size(); ++i) {
+        double const t = pts[i].first;
+        float const v = pts[i].second;
+        if (t > advanceSec) {
+            if (!addedStart && i > 0) {
+                double const t0 = pts[i - 1].first;
+                float const v0 = pts[i - 1].second;
+                double const span = t - t0;
+                float const interp = span > 1e-9
+                    ? static_cast<float>(v0 + (v - v0) * std::clamp((advanceSec - t0) / span, 0.0, 1.0))
+                    : v0;
+                sc.channel->addFadePoint(chStartParent, interp);
+                addedStart = true;
+            }
+            unsigned long long const ptClock = chStartParent +
+                static_cast<unsigned long long>(std::llround((t - advanceSec) * parentRate));
+            sc.channel->addFadePoint(ptClock, v);
+        }
+    }
+    if (!addedStart && pts.back().first <= advanceSec) {
+        sc.channel->addFadePoint(chStartParent, pts.back().second);
+    }
+}
+
+void clearPauseState() {
+    s_pausedChannels.clear();
+    s_pausedStateValid = false;
+    s_pausedFixed = false;
 }
 
 double syncBias() {
@@ -357,6 +547,29 @@ void writeLog() {
         "song-sync-triggers.csv",
         "time,level_id,attempt,channel_id,fixed,song_late_ms,start_minus_target_samples,skip_ms,block,clock_range_ms\n",
         s_triggerRows);
+    appendCsv(
+        "song-sync-pauses.csv",
+        "time,level_id,attempt,channel_id,fixed,song_late_ms,start_minus_target_samples,skip_ms,block,clock_range_ms\n",
+        s_pauseRows);
+}
+
+// song_late_ms in song-sync-pauses.csv measures drift added by the pause (ideal = 0.0 ms),
+// whereas respawns/triggers target -syncBias() to preserve GD's average offset.
+void beginPauseMeasure(FMOD::Channel* channel, int channelID, bool fixed, double resumeZero, double advanceReal, double targetMaster, unsigned int startPcm, double songRate) {
+    if (!channel || resumeZero <= 0.0 || songRate <= 0.0) return;
+    TriggerMeasure m;
+    m.active = true;
+    m.fixed = fixed;
+    m.isPause = true;
+    m.channelID = channelID;
+    m.due = resumeZero;
+    m.advanceReal = advanceReal;
+    m.target = targetMaster;
+    m.resumedAt = now();
+    m.position = startPcm;
+    m.songRate = songRate;
+    m.channel = channel;
+    s_triggerMeasures.push_back(m);
 }
 
 void beginTriggerMeasure(FMODAudioEngine* engine, FMOD::Channel* channel, int channelID, StartingTrigger const& st, double effectiveSkipMs, double targetMaster, unsigned int startPcm, double effPitch) {
@@ -385,13 +598,29 @@ void finishTriggerMeasure(TriggerMeasure& m, PlayLayer* layer) {
     if (!origin) return;
     double const songZero = (m.startSample - *origin) / s_clock.rate;
     double const late = songZero - m.advanceReal - m.due;
-    TRACE("trigger_truth,{},{},{:.4f},{:.1f},{:.1f}", m.channelID, m.fixed ? 1 : 0, late * 1000,
+    TRACE("{},{},{},{:.4f},{:.1f},{:.1f}", m.isPause ? "pause_truth" : "trigger_truth", m.channelID, m.fixed ? 1 : 0, late * 1000,
         m.fixed ? (m.startSample - m.target) : 0.0, m.advanceReal * 1000);
-    s_triggerRows += fmt::format("{},{},{},{},{},{:.2f},{},{:.1f},{},{:.1f}\n",
+    auto& dst = m.isPause ? s_pauseRows : s_triggerRows;
+    dst += fmt::format("{},{},{},{},{},{:.2f},{},{:.1f},{},{:.1f}\n",
         std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count(),
         layer->m_level ? layer->m_level->m_levelID.value() : 0, layer->m_attempts, m.channelID,
         m.fixed ? 1 : 0, late * 1000, m.fixed ? fmt::format("{:.0f}", m.startSample - m.target) : "",
         m.advanceReal * 1000, static_cast<int>(s_clock.block), s_clock.rangeMs());
+}
+
+void flushPausedTriggers(FMODAudioEngine* engine, double resumeZero) {
+    auto unpauseMap = [&](std::unordered_map<int, PendingTrigger>& map) {
+        for (auto& [id, p] : map) {
+            if (!p.paused) continue;
+            p.paused = false;
+            p.due = resumeZero - p.pausedOffset;
+            if (p.seeked) {
+                p.plannedStart = exactStartForSkip(p.due, p.skipSongMs, effectivePitch(p.pitch, engine));
+            }
+        }
+    };
+    unpauseMap(s_pending);
+    unpauseMap(s_pendingReady);
 }
 
 void flushResetTriggers(FMODAudioEngine* engine) {
@@ -461,6 +690,9 @@ struct ResetScope {
             finishTriggerMeasures(layer);
             s_pending.clear();
             s_pendingReady.clear();
+            s_tracks.clear();
+            clearPauseState();
+            s_lastUpdateTime = 0;
             s_seeked = false;
             s_awaitingResume = true;
             s_resetResumed = false;
@@ -569,6 +801,7 @@ class $modify(FMODAudioEngine) {
             if (pit == s_pending.end()) continue;
             auto& p = pit->second;
 
+            if (p.paused) continue;
             if (!p.prep && p.due > 0 && t - p.due > kTriggerExpire) {
                 s_pending.erase(pit);
                 continue;
@@ -810,6 +1043,10 @@ class $modify(FMODAudioEngine) {
             }
         }
 
+        if (st.fixed && targetMaster > 0.0 && hasActualPcm) {
+            seedTrack(musicID, channel, targetMaster, actualPcm, effectiveChannelRate(channel, m_backgroundMusicChannel));
+        }
+
         if constexpr (kMeasure) {
             beginTriggerMeasure(this, channel, musicID, st, effectiveSkipMs, targetMaster, actualPcm, effPitch);
         }
@@ -819,14 +1056,288 @@ class $modify(FMODAudioEngine) {
 };
 
 class $modify(GJBaseGameLayer) {
-    // Careful: GD's own code never uses `this` in here, so its callers leave garbage in it.
+    // Careful: GD's own code never uses `this` in pauseAudio or resumeAudio, so its callers leave garbage in it.
+    void pauseAudio() {
+        auto engine = FMODAudioEngine::sharedEngine();
+        auto layer = PlayLayer::get();
+        // If the player paused again during the 2-frame resume countdown, keep the original freeze snapshot.
+        if (s_pausedStateValid) {
+            GJBaseGameLayer::pauseAudio();
+            return;
+        }
+        clearPauseState();
+
+        if (layer && engine && engine->m_system && !layer->m_playerDied && !s_seeked && !s_awaitingResume && s_lastUpdateTime > 0.0) {
+            auto pauseMap = [&](std::unordered_map<int, PendingTrigger>& map) {
+                for (auto& [id, p] : map) {
+                    if (!p.prep && !p.paused && p.due > 0.0) {
+                        p.paused = true;
+                        p.pausedOffset = s_lastUpdateTime - p.due;
+                    }
+                }
+            };
+            pauseMap(s_pending);
+            pauseMap(s_pendingReady);
+
+            if (s_fixNext || kMeasure) {
+                double const tNow = now();
+                auto origin = s_clock.origin();
+                auto musicGroup = engine->m_backgroundMusicChannel;
+                // pauseGame resets m_backgroundMusicChannel pitch to 1 before calling pauseAudio.
+                double const activeGroupPitch = s_inPauseGame ? s_prePauseGroupPitch : groupPitch(engine);
+
+                struct ActiveCh {
+                    int id;
+                    FMOD::Channel* ch;
+                    double songRate;
+                    unsigned long long parentClock = 0;
+                    unsigned long long delayStart = 0;
+                    unsigned long long delayEnd = 0;
+                    bool stopCh = true;
+                    unsigned int pcm = 0;
+                    bool ok = false;
+                };
+                std::vector<ActiveCh> active;
+                for (auto const& [id, music] : engine->m_fmodMusic) {
+                    if (id < 0) continue;
+                    auto ch = engine->getActiveMusicChannel(id);
+                    if (!ch) continue;
+                    bool isPlaying = false;
+                    bool isPaused = false;
+                    if (ch->isPlaying(&isPlaying) != FMOD_OK || !isPlaying) continue;
+                    if (ch->getPaused(&isPaused) != FMOD_OK || isPaused) continue;
+                    active.push_back({id, ch, effectiveChannelRate(ch, activeGroupPitch)});
+                }
+
+                unsigned long long masterClock = 0;
+                unsigned long long groupStart = 0;
+                if (!active.empty()) {
+                    DspLock lock(engine->m_system);
+                    if (auto master = AudioClock::master()) master->getDSPClock(&masterClock, nullptr);
+                    if (musicGroup) musicGroup->getDelay(&groupStart, nullptr, nullptr);
+                    for (auto& item : active) {
+                        item.ch->getDSPClock(nullptr, &item.parentClock);
+                        item.ch->getDelay(&item.delayStart, &item.delayEnd, &item.stopCh);
+                        item.ok = item.ch->getPosition(&item.pcm, FMOD_TIMEUNIT_PCM) == FMOD_OK;
+                    }
+                }
+
+                double const freezeMaster = origin
+                    ? (*origin + s_clock.rate * s_lastUpdateTime)
+                    : (static_cast<double>(masterClock) - s_clock.rate * std::max(0.0, tNow - s_lastUpdateTime));
+                double const effectiveMaster = std::max(static_cast<double>(masterClock), static_cast<double>(groupStart));
+
+                for (auto const& item : active) {
+                    if (!item.ok) continue;
+                    double masterAtPcmZero = 0.0;
+                    if (item.delayStart > item.parentClock) {
+                        double const startMaster = effectiveMaster +
+                            static_cast<double>(item.delayStart - item.parentClock) / activeGroupPitch;
+                        masterAtPcmZero = startMaster - static_cast<double>(item.pcm) * (s_clock.rate / item.songRate);
+                    }
+                    else if (auto it = s_tracks.find(item.id); it != s_tracks.end() && it->second.valid &&
+                             it->second.channel == item.ch && std::abs(it->second.songRate - item.songRate) <= 1e-3) {
+                        masterAtPcmZero = it->second.masterAtPcmZero;
+                    }
+                    else {
+                        masterAtPcmZero = effectiveMaster - static_cast<double>(item.pcm) * (s_clock.rate / item.songRate);
+                    }
+
+                    PausedChannel sc;
+                    sc.musicID = item.id;
+                    sc.channel = item.ch;
+                    sc.songRate = item.songRate;
+                    sc.groupPitch = activeGroupPitch;
+                    sc.exactPcmAtFreeze = (freezeMaster - masterAtPcmZero) * (item.songRate / s_clock.rate);
+                    sc.desiredPcmUnwrapped = sc.exactPcmAtFreeze;
+                    sc.pcmAtPause = item.pcm;
+
+                    FMOD::Sound* sound = nullptr;
+                    if (item.ch->getCurrentSound(&sound) == FMOD_OK && sound) {
+                        sound->getLength(&sc.lengthPcm, FMOD_TIMEUNIT_PCM);
+                    }
+                    sc.looping = readChannelLoop(item.ch, sc.loopStart, sc.loopEnd);
+                    if (item.delayEnd > 0) {
+                        double const stopMaster = effectiveMaster + (item.delayEnd >= item.parentClock
+                            ? static_cast<double>(item.delayEnd - item.parentClock)
+                            : -static_cast<double>(item.parentClock - item.delayEnd)) / activeGroupPitch;
+                        sc.hasStop = true;
+                        sc.stopChannels = item.stopCh;
+                        sc.remStopSec = (stopMaster - freezeMaster) / s_clock.rate;
+                    }
+                    unsigned int numFade = 0;
+                    if (item.ch->getFadePoints(&numFade, nullptr, nullptr) == FMOD_OK && numFade > 0) {
+                        std::vector<unsigned long long> clocks(numFade);
+                        std::vector<float> vols(numFade);
+                        if (item.ch->getFadePoints(&numFade, clocks.data(), vols.data()) == FMOD_OK) {
+                            sc.fadePointsSec.reserve(numFade);
+                            for (unsigned int i = 0; i < numFade; ++i) {
+                                double const ptMaster = effectiveMaster + (clocks[i] >= item.parentClock
+                                    ? static_cast<double>(clocks[i] - item.parentClock)
+                                    : -static_cast<double>(item.parentClock - clocks[i])) / activeGroupPitch;
+                                sc.fadePointsSec.emplace_back((ptMaster - freezeMaster) / s_clock.rate, vols[i]);
+                            }
+                        }
+                    }
+                    s_pausedChannels.push_back(std::move(sc));
+                }
+                if (!s_pausedChannels.empty()) {
+                    s_pausedStateValid = true;
+                    s_pausedFixed = s_fixNext;
+                }
+            }
+        }
+
+        GJBaseGameLayer::pauseAudio();
+    }
+
     void resumeAudio() {
         auto engine = FMODAudioEngine::sharedEngine();
         auto music = engine ? engine->m_backgroundMusicChannel : nullptr;
         auto layer = PlayLayer::get();
         if (!music) return GJBaseGameLayer::resumeAudio();
         if (!s_seeked || !layer) {
-            music->setDelay(0, 0, false);   // not a respawn (unpausing, editor): plain start
+            if (layer && !s_awaitingResume) {
+                double const resumeZero = s_frameStart - s_realDelta;
+                if (s_pausedStateValid) {
+                    bool const fixedPause = s_pausedFixed;
+                    auto paused = std::move(s_pausedChannels);
+                    clearPauseState();
+
+                    struct ResolvedPause {
+                        PausedChannel sc;
+                        unsigned int actualPcm = 0;
+                        double actualUnwrapped = 0;
+                        double targetMaster = 0;
+                    };
+                    std::vector<ResolvedPause> resolved;
+
+                    if (fixedPause) {
+                        for (auto& sc : paused) {
+                            if (!sc.channel || engine->getActiveMusicChannel(sc.musicID) != sc.channel) {
+                                sc.channel = nullptr;
+                                continue;
+                            }
+                            if (!sc.seekIssued) {
+                                if (!issuePauseSeek(sc, kLead)) {
+                                    // Seek failed even on resume: fall back to current paused position rather than dropping the channel.
+                                    sc.desiredPcmUnwrapped = static_cast<double>(sc.pcmAtPause);
+                                    sc.seekIssued = true;
+                                    sc.seekSkipped = true;
+                                }
+                            }
+                        }
+                        waitPausedSeeksReady(paused, 0.010);
+
+                        for (auto& sc : paused) {
+                            if (!sc.channel) continue;
+                            if (sc.pastEnd) {
+                                sc.channel->stop();
+                                continue;
+                            }
+                            unsigned int actualPcm = 0;
+                            if (sc.channel->getPosition(&actualPcm, FMOD_TIMEUNIT_PCM) != FMOD_OK) continue;
+                            double actualUnwrapped = unwrapPausedPcm(sc, actualPcm);
+                            double exactStart = resumeZero + (actualUnwrapped - sc.exactPcmAtFreeze) / sc.songRate;
+                            if (exactStart < now() + kMinLead) {
+                                double const retryLead = (now() + kLead) - resumeZero;
+                                if (issuePauseSeek(sc, retryLead)) {
+                                    if (sc.pastEnd) {
+                                        sc.channel->stop();
+                                        continue;
+                                    }
+                                    if (!sc.seekSkipped) waitSoundReady(sc.channel, 0.010);
+                                    if (sc.channel->getPosition(&actualPcm, FMOD_TIMEUNIT_PCM) == FMOD_OK) {
+                                        actualUnwrapped = unwrapPausedPcm(sc, actualPcm);
+                                        exactStart = resumeZero + (actualUnwrapped - sc.exactPcmAtFreeze) / sc.songRate;
+                                    }
+                                }
+                            }
+                            // exactPcmAtFreeze already includes the initial syncBias, so only advance by kLead here.
+                            double const tNow = now();
+                            double const startTime = std::max(exactStart, tNow + kMinLead);
+                            double const counter = AudioClock::samplesNow();
+                            auto origin = s_clock.origin();
+                            double target = origin ? *origin + s_clock.rate * startTime
+                                                   : counter + s_clock.rate * (startTime - tNow);
+                            target = std::round(std::max(target, counter + s_clock.block));
+                            resolved.push_back({std::move(sc), actualPcm, actualUnwrapped, target});
+                        }
+                    }
+
+                    if (!resolved.empty()) {
+                        // Delaying the music group to baseTarget freezes parentClock until baseTarget;
+                        // hold lockDSP so parentClock cannot advance while setting group + channel delays.
+                        double baseTarget = resolved[0].targetMaster;
+                        for (auto const& r : resolved) baseTarget = std::min(baseTarget, r.targetMaster);
+                        {
+                            DspLock lock(engine->m_system);
+                            unsigned long long parentClock = 0;
+                            resolved[0].sc.channel->getDSPClock(nullptr, &parentClock);
+                            music->setDelay(static_cast<unsigned long long>(baseTarget), 0, false);
+
+                            for (auto const& r : resolved) {
+                                double const parentRate = s_clock.rate * r.sc.groupPitch;
+                                unsigned long long const deltaFromBase = static_cast<unsigned long long>(
+                                    std::llround(std::max(0.0, r.targetMaster - baseTarget) * r.sc.groupPitch));
+                                unsigned long long const chStartParent = parentClock + deltaFromBase;
+                                double const advanceSec = (r.actualUnwrapped - r.sc.exactPcmAtFreeze) / r.sc.songRate;
+
+                                if (r.sc.hasStop) {
+                                    double const remStopAfterStart = std::max(0.0, r.sc.remStopSec - advanceSec);
+                                    unsigned long long const stopParent = chStartParent +
+                                        static_cast<unsigned long long>(std::llround(remStopAfterStart * parentRate));
+                                    r.sc.channel->setDelay(chStartParent, stopParent, r.sc.stopChannels);
+                                }
+                                else if (deltaFromBase > 0) {
+                                    r.sc.channel->setDelay(chStartParent, 0, false);
+                                }
+                                else {
+                                    r.sc.channel->setDelay(0, 0, false);
+                                }
+                                restoreFadePoints(r.sc, chStartParent, advanceSec, parentRate);
+                                seedTrack(r.sc.musicID, r.sc.channel, r.targetMaster, r.actualPcm, r.sc.songRate);
+                            }
+                        }
+
+                        GJBaseGameLayer::resumeAudio();
+                        if constexpr (kMeasure) {
+                            for (auto const& r : resolved) {
+                                double const advanceSec = (r.actualUnwrapped - r.sc.exactPcmAtFreeze) / r.sc.songRate;
+                                beginPauseMeasure(r.sc.channel, r.sc.musicID, true, resumeZero, advanceSec, r.targetMaster, r.actualPcm, r.sc.songRate);
+                            }
+                        }
+                        flushPausedTriggers(engine, resumeZero);
+                        return;
+                    }
+
+                    music->setDelay(0, 0, false);
+                    if constexpr (kMeasure) {
+                        if (!fixedPause) {
+                            for (auto const& sc : paused) {
+                                if (!sc.channel || engine->getActiveMusicChannel(sc.musicID) != sc.channel) continue;
+                                unsigned int actualPcm = 0;
+                                if (sc.channel->getPosition(&actualPcm, FMOD_TIMEUNIT_PCM) != FMOD_OK) continue;
+                                double const actualUnwrapped = unwrapPausedPcm(sc, actualPcm);
+                                double const advanceSec = (actualUnwrapped - sc.exactPcmAtFreeze) / sc.songRate;
+                                beginPauseMeasure(sc.channel, sc.musicID, false, resumeZero, advanceSec, 0.0, actualPcm, sc.songRate);
+                            }
+                        }
+                    }
+                    GJBaseGameLayer::resumeAudio();
+                    flushPausedTriggers(engine, resumeZero);
+                    return;
+                }
+
+                // Unpause pending triggers even if no music channel was active when paused.
+                music->setDelay(0, 0, false);
+                GJBaseGameLayer::resumeAudio();
+                flushPausedTriggers(engine, resumeZero);
+                return;
+            }
+
+            clearPauseState();
+            music->setDelay(0, 0, false);   // not a respawn or tracked pause (editor, etc.): plain start
             GJBaseGameLayer::resumeAudio();
             if (layer && s_awaitingResume) {
                 s_resetLevelZero = s_frameStart - s_realDelta;
@@ -837,6 +1348,7 @@ class $modify(GJBaseGameLayer) {
             return;
         }
 
+        clearPauseState();
         s_seeked = false;
         s_awaitingResume = false;
         s_resetLevelZero = s_frameStart - s_realDelta;
@@ -865,6 +1377,15 @@ class $modify(GJBaseGameLayer) {
             target = std::max(target, counter + s_clock.block);
             a.target = std::floor(target);
             music->setDelay(static_cast<unsigned long long>(a.target), 0, false);
+            for (auto const& [id, m] : engine->m_fmodMusic) {
+                if (id < 0) continue;
+                auto ch = engine->getActiveMusicChannel(id);
+                if (!ch) continue;
+                unsigned int pos = 0;
+                if (ch->getPosition(&pos, FMOD_TIMEUNIT_PCM) == FMOD_OK) {
+                    seedTrack(id, ch, a.target, pos, effectiveChannelRate(ch, music));
+                }
+            }
         }
         else {
             music->setDelay(0, 0, false);
@@ -885,9 +1406,125 @@ class $modify(GJBaseGameLayer) {
         GJBaseGameLayer::update(dt);
         s_inUpdate = false;
 
+        auto layer = PlayLayer::get();
+        bool const isPlayLayer = layer && static_cast<GJBaseGameLayer*>(layer) == this;
+        bool const stepped = m_gameState.m_levelTime > s_levelTimeBefore || m_extraDelta > s_extraDeltaBefore;
+
+        if (isPlayLayer && !m_playerDied && stepped) {
+            s_lastUpdateTime = s_frameStart;
+            if (auto engine = FMODAudioEngine::sharedEngine(); engine && engine->m_system) {
+                auto musicGroup = engine->m_backgroundMusicChannel;
+                double const grpPitch = groupPitch(engine);
+                std::vector<std::pair<int, FMOD::Channel*>> unsettled;
+
+                // Keep seeded channels lock-free; only take lockDSP for unseeded, externally seeked, or re-pitched ones.
+                for (auto const& [id, music] : engine->m_fmodMusic) {
+                    if (id < 0) continue;
+                    auto ch = engine->getActiveMusicChannel(id);
+                    if (!ch) continue;
+                    bool isPlaying = false;
+                    bool isPaused = false;
+                    if (ch->isPlaying(&isPlaying) != FMOD_OK || !isPlaying) continue;
+                    if (ch->getPaused(&isPaused) != FMOD_OK || isPaused) continue;
+
+                    double const songRate = effectiveChannelRate(ch, grpPitch);
+                    unsigned int pcm = 0;
+                    if (ch->getPosition(&pcm, FMOD_TIMEUNIT_PCM) != FMOD_OK) continue;
+
+                    auto& tr = s_tracks[id];
+                    if (tr.channel != ch || std::abs(tr.songRate - songRate) > 1e-3) {
+                        tr = ChannelTrack{};
+                        tr.channel = ch;
+                        tr.songRate = songRate;
+                        tr.lastPcm = pcm;
+                        tr.looping = readChannelLoop(ch, tr.loopStart, tr.loopEnd);
+                        unsettled.emplace_back(id, ch);
+                    }
+                    else if (tr.settled) {
+                        if (pcm < tr.lastPcm) {
+                            if (tr.looping && tr.loopEnd > tr.loopStart) {
+                                tr.masterAtPcmZero += static_cast<double>(tr.loopEnd - tr.loopStart) * (s_clock.rate / songRate);
+                                tr.lastPcm = pcm;
+                                double const approxEst = AudioClock::samplesNow() - static_cast<double>(pcm) * (s_clock.rate / songRate);
+                                if (std::abs(approxEst - tr.masterAtPcmZero) > 6.0 * s_clock.block) {
+                                    tr.settled = false;
+                                    tr.valid = false;
+                                    tr.settleSamples = 0;
+                                    unsettled.emplace_back(id, ch);
+                                }
+                            }
+                            else {
+                                tr.settled = false;
+                                tr.valid = false;
+                                tr.settleSamples = 0;
+                                tr.lastPcm = pcm;
+                                unsettled.emplace_back(id, ch);
+                            }
+                        }
+                        else if (pcm > tr.lastPcm) {
+                            double const approxEst = AudioClock::samplesNow() - static_cast<double>(pcm) * (s_clock.rate / songRate);
+                            if (std::abs(approxEst - tr.masterAtPcmZero) > 6.0 * s_clock.block) {
+                                tr.settled = false;
+                                tr.valid = false;
+                                tr.settleSamples = 0;
+                                unsettled.emplace_back(id, ch);
+                            }
+                            tr.lastPcm = pcm;
+                        }
+                    }
+                    else {
+                        unsettled.emplace_back(id, ch);
+                    }
+                }
+
+                if (!unsettled.empty()) {
+                    DspLock lock(engine->m_system);
+                    unsigned long long masterClock = 0;
+                    if (auto master = AudioClock::master()) master->getDSPClock(&masterClock, nullptr);
+                    unsigned long long groupStart = 0;
+                    if (musicGroup) musicGroup->getDelay(&groupStart, nullptr, nullptr);
+                    if (groupStart <= masterClock) {
+                        double const counter = static_cast<double>(masterClock);
+                        for (auto const& [id, ch] : unsettled) {
+                            unsigned long long parentClock = 0;
+                            unsigned long long delayStart = 0;
+                            ch->getDSPClock(nullptr, &parentClock);
+                            ch->getDelay(&delayStart, nullptr, nullptr);
+                            if (delayStart > parentClock) continue;
+
+                            unsigned int pcm = 0;
+                            if (ch->getPosition(&pcm, FMOD_TIMEUNIT_PCM) != FMOD_OK) continue;
+                            auto& tr = s_tracks[id];
+                            double const est = counter - static_cast<double>(pcm) * (s_clock.rate / tr.songRate);
+                            if (!tr.valid) {
+                                tr.masterAtPcmZero = est;
+                                tr.lastPcm = pcm;
+                                tr.valid = true;
+                                tr.settleSamples = 1;
+                            }
+                            else if (pcm > tr.lastPcm) {
+                                if (std::abs(est - tr.masterAtPcmZero) > 4.0 * s_clock.block) {
+                                    tr.masterAtPcmZero = est;
+                                    tr.settleSamples = 0;
+                                }
+                                else if (est < tr.masterAtPcmZero) {
+                                    tr.masterAtPcmZero = est;
+                                }
+                                tr.lastPcm = pcm;
+                                if (++tr.settleSamples >= 20) tr.settled = true;
+                            }
+                            else if (pcm < tr.lastPcm) {
+                                tr.masterAtPcmZero = est;
+                                tr.lastPcm = pcm;
+                                tr.settleSamples = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if constexpr (kMeasure) {
-            auto layer = PlayLayer::get();
-            bool const isPlayLayer = layer && static_cast<GJBaseGameLayer*>(layer) == this;
             if (isPlayLayer && (!s_triggerMeasures.empty() || s_attempt.active)) {
                 auto engine = FMODAudioEngine::sharedEngine();
                 if (engine && engine->m_system) {
@@ -1032,10 +1669,39 @@ class $modify(PlayLayer) {
     void pauseGame(bool unfocused) {
         finishAttempt(this);
         finishTriggerMeasures(this);
-        std::erase_if(s_pending, [](auto const& kv) { return !kv.second.prep; });
-        std::erase_if(s_pendingReady, [](auto const& kv) { return !kv.second.prep; });
+        auto engine = FMODAudioEngine::sharedEngine();
+        double const prevPitch = s_prePauseGroupPitch;
+        bool const prevInPause = s_inPauseGame;
+        s_prePauseGroupPitch = groupPitch(engine);
+        s_inPauseGame = true;
         PlayLayer::pauseGame(unfocused);
+        s_inPauseGame = prevInPause;
+        s_prePauseGroupPitch = prevPitch;
         writeLog();
+    }
+
+    // Kick off and wait out pause-resume seeks during GD's 2-frame m_resumeTimer wait (where dt is zeroed)
+    // so the first moving frame never stalls.
+    void resume() {
+        PlayLayer::resume();
+        if (!s_pausedStateValid || s_seeked) return;
+        if (m_resumeTimer <= 0 || m_playerDied) {
+            clearPauseState();
+            return;
+        }
+        if (!s_pausedFixed) return;
+        auto engine = FMODAudioEngine::sharedEngine();
+        if (!engine) return;
+        for (auto& sc : s_pausedChannels) {
+            if (engine->getActiveMusicChannel(sc.musicID) == sc.channel) {
+                // On transient setPosition failure, leave seekIssued false so resumeAudio retries 2 frames later.
+                if (!sc.seekIssued) (void)issuePauseSeek(sc, kLead);
+            }
+            else {
+                sc.channel = nullptr;
+            }
+        }
+        waitPausedSeeksReady(s_pausedChannels, 0.025);
     }
 
     void onQuit() {
@@ -1043,6 +1709,9 @@ class $modify(PlayLayer) {
         finishTriggerMeasures(this);
         s_pending.clear();
         s_pendingReady.clear();
+        s_tracks.clear();
+        clearPauseState();
+        s_lastUpdateTime = 0;
         s_seeked = false;
         s_awaitingResume = false;
         s_resetResumed = false;
